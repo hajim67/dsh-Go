@@ -11,6 +11,11 @@ name: Pet roam APK
 
 on:
   workflow_dispatch:
+    inputs:
+      side:
+        description: Build the side-by-side "DSH Go 测试" app (package …dsh_app.test)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -161,11 +166,17 @@ jobs:
       - name: Build the arm64 release APK
         run: |
           set -euo pipefail
-          bash tooling/build-apk.sh --no-companion --no-star --build-name "$APP_VERSION"
+          extra=()
+          suffix=""
+          if [ "${{ inputs.side }}" = "true" ]; then
+            extra+=(--side)
+            suffix="-side"
+          fi
+          bash tooling/build-apk.sh --no-companion --no-star --build-name "$APP_VERSION" "${extra[@]}"
           apk="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
           mkdir -p out
-          cp "$apk" "out/dsh-go-$APP_VERSION-arm64.apk"
-          (cd out && sha256sum "dsh-go-$APP_VERSION-arm64.apk" > SHA256SUMS && cat SHA256SUMS)
+          cp "$apk" "out/dsh-go-$APP_VERSION${suffix}-arm64.apk"
+          (cd out && sha256sum "dsh-go-$APP_VERSION${suffix}-arm64.apk" > SHA256SUMS && cat SHA256SUMS)
 
       - name: Remove the signing key
         if: always()
@@ -176,7 +187,7 @@ jobs:
         with:
           name: dsh-go-pet-roam-apk
           path: |
-            out/dsh-go-${{ env.APP_VERSION }}-arm64.apk
+            out/*.apk
             out/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
