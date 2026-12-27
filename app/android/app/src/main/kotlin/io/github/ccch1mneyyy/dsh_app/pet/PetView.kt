@@ -46,6 +46,8 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
     }
 
     interface Listener {
+        /** A finger went down on the body: a walk, if any, stops under it. */
+        fun onPress()
         fun onDragStart()
         fun onDrag(dx: Int, dy: Int)
         fun onDragEnd(velocityX: Float)
@@ -141,12 +143,25 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
             invalidate()
         }
 
+    /**
+     * Draws the current picture mirrored left↔right, about its cell's middle: the pet walks right
+     * with art that faces left (and the other way round, as the pack's `roam.faces` says). The
+     * touch body is mirrored with it.
+     */
+    var mirror = false
+        set(value) {
+            if (value == field) return
+            field = value
+            invalidate()
+        }
+
     fun setSprites(loaded: PetSprites.Loaded?) {
         sprites = loaded
         paint.isFilterBitmap = loaded?.pack?.crisp == false
         anim = null
         cell = -1
         fromAnim = null
+        mirror = false
         frame = loaded?.frames?.rest ?: FramePx(0, 0, 0, 0)
         requestLayout()
         invalidate()
@@ -225,6 +240,12 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
             canvas.save()
             canvas.rotate(lean, (rest.left + rest.right) / 2f - frame.left, (rest.bottom - frame.top).toFloat())
         }
+        val mirrored = mirror
+        if (mirrored) {
+            val at = s.frames.cell(a)
+            canvas.save()
+            canvas.scale(-1f, 1f, (at.left + at.right) / 2f - frame.left, (at.top + at.bottom) / 2f - frame.top)
+        }
         if (from != null && t < 1f && s.sheet(from) != null) {
             // Old × (1 − t) plus new × t in one layer: a true crossfade, the body never goes see-through.
             val layer = canvas.saveLayer(null, null)
@@ -244,6 +265,7 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
             }
             drawCell(canvas, s, a, cell, paint)
         }
+        if (mirrored) canvas.restore()
         if (leaning) canvas.restore()
     }
 
@@ -303,6 +325,7 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
                 // Off the body (a thought cloud, the air over a jump): not the pet's, and the rest
                 // of the gesture isn't either.
                 if (!onBody(event.x, event.y)) return false
+                listener.onPress()
                 downX = event.rawX
                 downY = event.rawY
                 lastX = downX
@@ -361,7 +384,13 @@ internal class PetView(context: Context, private val listener: Listener) : Frame
     /** Whether ([x], [y]) in the view is on the shown animation's body, or anywhere before any is shown. */
     private fun onBody(x: Float, y: Float): Boolean {
         val f = sprites?.frames ?: return true
-        return f.hit(anim).contains(x + frame.left, y + frame.top)
+        val cur = anim
+        val lx = x + frame.left
+        val px = if (mirror && cur != null) {
+            val at = f.cell(cur)
+            (at.left + at.right) - lx
+        } else lx
+        return f.hit(cur).contains(px, y + frame.top)
     }
 
     private fun velocity(): Float {

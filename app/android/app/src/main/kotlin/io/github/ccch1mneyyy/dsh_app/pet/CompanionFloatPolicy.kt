@@ -65,12 +65,16 @@ internal class CompanionTuck(private val idleMs: Long) {
     /**
      * Whether she should be tucked at [now]. [bubble]: one is up; [held]: something keeps her out
      * (a bubble's time, the bar, an answer on its way); [blocked]: a drag, the bar or the menu;
-     * [calm]: nothing runs or waits; [lastCallAt]: the last touch or call for attention.
+     * [calm]: nothing runs or waits; [lastCallAt]: the last touch or call for attention;
+     * [idleOk]: false when idling must not tuck her (out-of-app roaming), a hand still can.
      */
-    fun wanted(bubble: Boolean, held: Boolean, blocked: Boolean, calm: Boolean, lastCallAt: Long, now: Long): Boolean {
+    fun wanted(
+        bubble: Boolean, held: Boolean, blocked: Boolean, calm: Boolean, lastCallAt: Long, now: Long,
+        idleOk: Boolean = true,
+    ): Boolean {
         // Counted from her last bubble too, not just the last touch: a reply gets read before she goes.
         if (held || bubble) heldAt = now
-        val idle = calm && now - maxOf(lastCallAt, heldAt) >= idleMs
+        val idle = idleOk && calm && now - maxOf(lastCallAt, heldAt) >= idleMs
         val want = !bubble && !blocked && (byHand || idle)
         if (!want) byHand = false
         return want

@@ -53,6 +53,8 @@ class PetFrames(
     hitBoxes: Map<String, PetBox> = emptyMap(),
     /** A float's fixed viewport around its alpha box; docking reserves it, touch does not. */
     fullReach: FramePx? = null,
+    /** The animation it walks with ([PetPack.walking]); its cell is a grown frame but not dock reach. */
+    walkAnim: PetAnimation? = null,
 ) {
     val rest = FramePx(0, 0, (restBox.w * k).roundToInt(), (restBox.h * k).roundToInt())
 
@@ -78,13 +80,22 @@ class PetFrames(
     val held: FramePx = heldAnim?.let { rest.union(cell(it)) } ?: rest
 
     /** By animation name: the frame each animation reaching past rest gets while it shows. */
-    val grown: Map<String, FramePx> = grownAnims
+    val grown: Map<String, FramePx> = (grownAnims + listOfNotNull(walkAnim))
         .filter { it.name != heldAnim?.name }
         .associate { it.name to rest.union(cell(it)) }
         .filterValues { it != rest }
 
-    /** Rest and every grown frame: what a docked pet may need on screen. */
-    val reach: FramePx = fullReach ?: grown.values.fold(rest, FramePx::union)
+    /**
+     * Rest and every grown frame: what a docked pet may need on screen. The walk animation is left
+     * out: it shows while the pet is off the dock, and [walkReach] keeps it on screen then.
+     */
+    val reach: FramePx = fullReach ?: grownAnims
+        .filter { it.name != heldAnim?.name }
+        .map { rest.union(cell(it)) }
+        .fold(rest, FramePx::union)
+
+    /** Rest, every docked frame and the walk animation's cell: where a walking pet may go. */
+    val walkReach: FramePx = walkAnim?.let { grown[it.name] }?.let { reach.union(it) } ?: reach
 
     private val hits: Map<String, FramePx> = hitBoxes.mapValues { (_, box) -> rest.union(place(box)) }
 
@@ -113,14 +124,17 @@ class PetFrames(
 
     companion object {
         /**
-         * Every animation the out-of-app pet may show (roam aside: it doesn't roam) gets a frame
-         * that holds its whole cell, and a body to touch.
+         * Every animation the out-of-app pet may show gets a frame that holds its whole cell, and a
+         * body to touch. The walk animation ([PetPack.walking]) is a grown frame too, so a walk
+         * that reaches past rest is drawn whole, but it is not part of the dock [reach].
          */
         fun of(pack: PetPack, restBox: PetBox, k: Float): PetFrames {
             val shown = pack.usedAnimations(skipStates = setOf("roam")).mapNotNull { pack.animations[it] }
+            val walk = pack.walking()
             return PetFrames(
                 restBox, k, pack.reaction("drag"), shown, pack.contentBox,
-                shown.associate { it.name to pack.hitBoxFor(it) },
+                (shown + walk).distinctBy { it.name }.associate { it.name to pack.hitBoxFor(it) },
+                walkAnim = walk,
             )
         }
 

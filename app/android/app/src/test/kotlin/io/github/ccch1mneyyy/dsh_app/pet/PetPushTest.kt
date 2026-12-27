@@ -55,6 +55,14 @@ class PetPushTest {
         assertFalse(PetPush.fromMap(mapOf("reduceMotion" to false), now).reduceMotion)
     }
 
+    @Test fun roamingIsOnUnlessTheSenderSaysOff() {
+        // Older senders say nothing of roaming: on, as the new setting defaults.
+        assertTrue(PetPush.fromMap(emptyMap<String, Any>(), now).roam)
+        assertTrue(PetPush.fromMap(mapOf("roam" to true), now).roam)
+        assertFalse(PetPush.fromMap(mapOf("roam" to false), now).roam)
+        assertTrue(PetPush.fromMap(mapOf("roam" to "false"), now).roam)
+    }
+
     @Test fun noneMeansNoPet() {
         assertNull(PetPush.fromMap(mapOf("packId" to "none"), now).packId)
         assertNull(PetPush.fromMap(mapOf("packId" to "../evil"), now).packId)

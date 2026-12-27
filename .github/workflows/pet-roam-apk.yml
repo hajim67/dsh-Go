@@ -1,0 +1,123 @@
+# Builds an arm64 APK of this fork with the out-of-app pet's random roaming
+# (Kotlin: PetWander / PetOverlay / PetView / PetFrames / PetPack).
+#
+# Fork-only build: it does not publish a release, does not need the licensed
+# companion pack and signs with the generated debug key (no release secrets).
+# Everything else follows .github/workflows/runtime.yml and release-apk.yml.
+name: Pet roam APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pet-roam-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  FLUTTER_VERSION: 3.47.7
+  GRADLE_VERSION: 9.3.1
+  # The app's own version, so the build script accepts it; the build number stays the build minute.
+  APP_VERSION: 2.1.2-roam.1
+
+jobs:
+  apk:
+    name: Build the arm64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # The Aliyun Maven mirrors are slow and unreliable from GitHub-hosted runners.
+      DSH_MAVEN_MIRRORS: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      # gradlew is not tracked upstream; Flutter's build calls ./gradlew, so point it at the
+      # Gradle the setup step installed (as the upstream release runners do).
+      - name: Put Gradle where Flutter's build looks for it
+        run: |
+          printf '#!/usr/bin/env bash\nexec gradle "$@"\n' > app/android/gradlew
+          chmod +x app/android/gradlew
+
+      - name: Flutter packages and local.properties
+        working-directory: app
+        run: |
+          flutter pub get --enforce-lockfile
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+
+      # Fast check before the long runtime build: compile the app's Kotlin (the pet code is
+      # Kotlin) without the Dart/Flutter AOT step so a Kotlin mistake fails in a few minutes.
+      - name: Compile the app's Kotlin first
+        working-directory: app/android
+        run: gradle :app:compileArm64ReleaseKotlin -x :app:compileFlutterBuildArm64Release --stacktrace
+
+      - name: Restore the runtime download cache
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: runtime-downloads-v1-
+
+      - name: Build the arm64 runtime
+        run: bash runtime/build-runtime.sh arm64-v8a
+
+      - name: Save the runtime download cache
+        if: always() && steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: runtime/.cache
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
+
+      - name: Check the runtime bundle
+        run: python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Make sure the pinned NDK is installed
+        run: |
+          set -euo pipefail
+          ndk=$(python3 -c "import json; print(json.load(open('runtime/tawcroot/source.json'))['ndkVersion'])")
+          echo "NDK $ndk"
+          if [ ! -d "$ANDROID_HOME/ndk/$ndk" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
+          fi
+
+      # --no-companion: the licensed Live2D companion pack is not in the repository.
+      # --no-star: no donation prompt. No key.properties: release build signed with the debug key.
+      - name: Build the arm64 release APK
+        run: |
+          set -euo pipefail
+          bash tooling/build-apk.sh --no-companion --no-star --build-name "$APP_VERSION"
+          apk="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
+          mkdir -p out
+          cp "$apk" "out/dsh-go-$APP_VERSION-arm64.apk"
+          (cd out && sha256sum "dsh-go-$APP_VERSION-arm64.apk" > SHA256SUMS)
+          cat out/SHA256SUMS
+
+      - name: Keep the APK as a run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-go-pet-roam-apk
+          path: |
+            out/dsh-go-${{ env.APP_VERSION }}-arm64.apk
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

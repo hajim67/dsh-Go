@@ -169,6 +169,8 @@ data class PetPush(
     val hosts: List<PetHost> = emptyList(),
     /** 「闲着时变淡」: off, she stays whole and lit however long nothing goes on. */
     val fade: Boolean = true,
+    /** 「在桌面上随机走动」: off, she stays where she is docked. */
+    val roam: Boolean = true,
     /** The app's 声音 / 触感 switches: what her result bubble may add when it stands in for the notification. */
     val alertSound: Boolean = true,
     val alertHaptics: Boolean = true,
@@ -237,6 +239,7 @@ data class PetPush(
                     PetHost(ref, clean(h["label"] as? String, MAX_TITLE) ?: return@mapNotNull null, h["current"] == true)
                 },
                 fade = m["fade"] != false,
+                roam = m["roam"] != false,
                 alertSound = m["alertSound"] != false,
                 alertHaptics = m["alertHaptics"] != false,
             )

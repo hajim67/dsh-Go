@@ -154,6 +154,21 @@ class CompanionFloatPolicyTest {
         assertFalse(at(70_000, blocked = true)) // A drag, the bar or the menu.
     }
 
+    @Test fun idleDoesNotTuckWhileRoamingButAHandStillCan() {
+        val tuck = CompanionTuck(30_000)
+        // Idling never tucks her while the out-of-app pet roams, however long nothing happens.
+        assertFalse(tuck.wanted(bubble = false, held = false, blocked = false, calm = true,
+            lastCallAt = 0, now = 600_000, idleOk = false))
+        assertFalse(tuck.tucked)
+        // Put away by hand (a fling) still does.
+        tuck.putAway(null)
+        assertTrue(tuck.wanted(bubble = false, held = false, blocked = false, calm = true,
+            lastCallAt = 0, now = 600_000, idleOk = false))
+        // A bubble always brings her out.
+        assertFalse(tuck.wanted(bubble = true, held = true, blocked = false, calm = true,
+            lastCallAt = 0, now = 600_000, idleOk = false))
+    }
+
     @Test fun putAwayByHandTakesHerReplyAlongButNotTheNextOne() {
         val tuck = CompanionTuck(30_000)
         fun want(bubble: Boolean = false) = tuck.wanted(bubble, held = false, blocked = false,

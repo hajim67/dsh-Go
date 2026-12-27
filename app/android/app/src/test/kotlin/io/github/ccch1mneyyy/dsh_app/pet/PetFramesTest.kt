@@ -123,7 +123,7 @@ class PetFramesTest {
     private fun frames(p: PetPack, size: String = "medium", density: Float = 2.75f) =
         PetFrames.of(p, p.windowBox(), p.screenScale(PetSize.fromName(size), density))
 
-    /** What the out-of-app pet may show, but the drag pose (held): every state's, tier's, bonus, idle action and reaction; not roam's. */
+    /** What the out-of-app pet may show, but the drag pose (held): every state's, tier's, bonus, idle action and reaction; not roam's (it has its own walk frame). */
     private fun shownAnims(p: PetPack) =
         p.usedAnimations(skipStates = setOf("roam")).map { p.animations.getValue(it) }.filter { it.name != p.reaction("drag")?.name }
 
@@ -286,6 +286,10 @@ class PetFramesTest {
                         assertEquals("$where ${a.name}", f.rest.union(f.cell(a)), g)
                         assertTrue("$where ${a.name} ⊂ reach", f.reach.contains(g))
                     }
+                    // The walk animation has its own frame: grown while she walks, not part of the docked affordance.
+                    val walk = p.walking()
+                    assertEquals("$where walk", f.rest.union(f.cell(walk)), f.frameFor(walk, holding = false))
+                    assertTrue("$where walk ⊂ walkReach", f.walkReach.contains(f.frameFor(walk, holding = false)))
                     assertEquals(where, 0, f.rest.left)
                     assertEquals(where, 0, f.rest.top)
                 }
@@ -428,6 +432,19 @@ class PetFramesTest {
         assertEquals(f.grown.getValue("idle-look"), f.frameFor(p.animations.getValue("idle-look"), holding = false))
     }
 
+    /** The walk frame: the whole cell she walks with, inside walkReach, and not counted in dock reach. */
+    @Test fun theWalkAnimationFitsWalkReachButNotTheDockReach() {
+        for (id in packs) {
+            val p = shipped(id)
+            val f = frames(p)
+            val walk = p.walking()
+            assertEquals(f.rest.union(f.cell(walk)), f.frameFor(walk, holding = false))
+            assertTrue("$id walk ⊂ walkReach", f.walkReach.contains(f.frameFor(walk, holding = false)))
+            assertTrue("$id reach ⊂ walkReach", f.walkReach.contains(f.reach))
+            for (a in shownAnims(p)) assertTrue("$id ${a.name} ⊂ walkReach", f.walkReach.contains(f.frameFor(a, holding = false)))
+        }
+    }
+
     @Test fun aPackWithoutADragReactionOrGrownStatesNeverGrows() {
         val p = shipped("deepy-whale")
         val f = PetFrames(p.windowBox(), 3.75f, heldAnim = null)
@@ -473,7 +490,8 @@ class PetFramesTest {
                     for (side in Side.values()) for (y in listOf(0f, 0.37f, 1f)) {
                         val dock = Dock(side, y)
                         val rest = EdgeSnap.position(dock, f.reach, area, m)
-                        for (frame in listOf(f.rest) + f.grown.values) {
+                        // The walk frame is not docked: it shows while she is away from the dock.
+                        for (frame in listOf(f.rest) + f.grown.filterKeys { it != p.walking().name }.values) {
                             val w = PetFrames.windowAt(rest, frame)
                             val where = "$id $size $dock $area: $frame at $w"
                             assertTrue(where, w.x >= area.left + m && w.x + frame.width <= area.screenW - area.right - m)

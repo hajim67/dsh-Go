@@ -44,6 +44,7 @@ import android.view.Surface
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
@@ -126,6 +127,8 @@ internal object PetOverlay {
     private const val MIN_WAV_BYTES = 44 + 9_600
     /** A recording held this long without the system silencing it is a real one. */
     private const val SILENCE_CHECK_MS = 400L
+    /** States she may set off from: idle, or the app's own roam state. Not asleep, not busy. */
+    private val ROAM_STATES = setOf(PetPack.IDLE, PetPush.ROAM)
 
     private lateinit var app: Context
     private lateinit var prefs: SharedPreferences
@@ -224,6 +227,15 @@ internal object PetOverlay {
     private var dragging = false
     private var slideAnim: ValueAnimator? = null
     private var lastVisibility = Visibility.HIDDEN
+
+    // ---- roaming (docs/design/pets.md §2.7): now and then over other apps ---------------------
+    private val wander = PetWander()
+    private var wanderAnim: ValueAnimator? = null
+    private var wandering = false
+    private var wanderScheduled = false
+    /** The next walk comes soon (after she comes out, a touch or a bubble), not after the usual wait. */
+    private var wanderSoon = true
+    private val wanderRunnable = Runnable { startWander() }
     private var lastWhy = ""
 
     // ---- animation ----
@@ -340,10 +352,17 @@ internal object PetOverlay {
 
     fun push(args: Map<*, *>) {
         if (!initialized) return
+        val before = machine.last
         val p = PetPush.fromMap(args, now())
         machine.onPush(p, now())
         p.packId?.let { ensurePack(it, p.size) }
         retarget()
+        // 随机走动 turned off while she is out: home to her dock. Turned on: out of the edge, walk soon.
+        if (before?.roam == true && !p.roam) homeFromWander()
+        if (before?.roam == false && p.roam) {
+            wanderSoon = true
+            tucking.letGo()
+        }
         evaluate()
     }
 
@@ -606,6 +625,7 @@ internal object PetOverlay {
             // Keep the invisible PET ticket for openIntent's authenticated generation, but never
             // let polling, an incoming Dart push or window-cleanup callbacks re-show captured UI.
             stopLoop()
+            stopWander(redrawNow = false)
             stopCompanion()
             petView?.visibility = View.INVISIBLE
             speaksForResults = false
@@ -638,6 +658,7 @@ internal object PetOverlay {
                 alert.cancel()
                 petView?.cancelInteraction()
                 stopLoop()
+                stopWander(redrawNow = false)
                 stopCompanion()
                 // What held her out is gone with the screen: decide again, so the service can go.
                 val held = menuView != null || askView != null
@@ -649,6 +670,7 @@ internal object PetOverlay {
                 val before = lastAdd
                 if (!attachPet()) {
                     // With the permission now known not to work, decide again; else retry at the next poll.
+                    stopWander(redrawNow = false)
                     if (lastAdd != before) main.post(evaluateRunnable)
                 } else {
                     petView?.visibility = View.VISIBLE
@@ -661,8 +683,11 @@ internal object PetOverlay {
                     if (!systemShown || companionView != null) stopLoop() else startLoop()
                     val bubble = if (d.bubble?.ask != null || answerState.bubbleId != null) d.bubble else
                         companionBubble ?: companionWords(d.bubble)
+                    // A bubble, the menu or 问一句 stops a walk where it is, before anything is placed.
+                    if (bubble != null || !wanderAllowed()) stopWander(redrawNow = !capture.inFlight && systemShown)
                     tuck(bubble, t)
                     showBubble(bubble, pop = ring != null)
+                    if (wanderAllowed()) scheduleWander() else stopWander(redrawNow = false)
                     // Her bubble stands in for the quieted notification: it rings as that would have. Hidden by
                     // the system (another app's setHideOverlayWindows), the notification is not quiet and rings itself.
                     val push = machine.last
@@ -843,10 +868,12 @@ internal object PetOverlay {
     private fun tuck(bubble: PetBubble?, t: Long) {
         val v = petView ?: return
         val p = petParams ?: return
+        // With 随机走动 on, idling no longer tucks her: she stays out to walk (a fling still does).
         val want = tucking.wanted(
             bubble != null, machine.holding,
             blocked = dragging || askView != null || menuView != null,
             calm = machine.last?.active != true, lastCallAt = machine.lastCallAt, now = t,
+            idleOk = !roamEnabled(),
         )
         // A bubble while she is tucked or still sliding (out after a tap, in on her own): at rest at
         // once, so it is placed against her and shows in this same turn, not after the slide's poll.
@@ -1259,6 +1286,7 @@ internal object PetOverlay {
             }
             if (want == OverlayHost.APPLICATION) lastAdd = AddResult.OK
             if (companionEndpoint == null || companionRecovery.fallback) enter(view)
+            wanderSoon = true
             drawStill()
             true
         } catch (e: Exception) {
@@ -1281,6 +1309,7 @@ internal object PetOverlay {
         windows.retire()
         stopCompanion(restorePixels = false)
         stopLoop()
+        stopWander(redrawNow = false)
         openPendingIntent?.cancel()
         openPendingIntent = null
         if (initialized) app.getSystemService(NotificationManager::class.java)?.cancel(NOTICE_ID)
@@ -1441,6 +1470,141 @@ internal object PetOverlay {
         }
     }
 
+    // ---- roaming: now and then over other apps -----------------------------------------------
+
+    private fun roamEnabled() = machine.last?.roam != false
+
+    /**
+     * Whether now is a moment she may set off: idle (or the app's roam state), nothing running or
+     * waiting, no bubble, menu, 问一句 or capture, whole on screen (not tucked), not held. Dimmed
+     * is still idle: she strolls at her dimmed alpha. As the chat page, never asleep or reduced.
+     */
+    private fun wanderAllowed(): Boolean {
+        val push = machine.last ?: return false
+        val v = petView ?: return false
+        return roamEnabled() && animationsOn() && lastVisibility == Visibility.SHOWN && systemShown &&
+            push.state in ROAM_STATES && !push.active && !machine.holding && alive(petTicket) &&
+            v.companionGeometry == null && companionView == null && !dragging && !tucking.tucked &&
+            askView == null && menuView == null && bubbleView == null && !capture.inFlight
+    }
+
+    /** Holds the next walk to one at a time: posted once ([wanderScheduled]) until it runs or is cancelled. */
+    private fun scheduleWander() {
+        if (wanderScheduled || wandering || wanderAnim != null || slideAnim != null) return
+        if (!wanderAllowed()) return
+        wanderScheduled = true
+        val delay = if (wanderSoon) wander.firstWaitMs() else wander.nextWaitMs()
+        wanderSoon = false
+        main.postDelayed(wanderRunnable, delay)
+    }
+
+    private fun cancelWander() {
+        main.removeCallbacks(wanderRunnable)
+        wanderScheduled = false
+    }
+
+    /**
+     * Stops a walk where it is and puts the pushed animation back; she stays where she stopped.
+     * [redrawNow]: redraw at once (false when the caller is hiding or moving her anyway).
+     * [later]: the next walk comes soon (a touch, a bubble, activity), not after the usual wait.
+     */
+    private fun stopWander(redrawNow: Boolean = true, later: Boolean = true) {
+        cancelWander()
+        if (later) wanderSoon = true
+        if (!wandering) return
+        wandering = false
+        wanderAnim?.let { animation ->
+            wanderAnim = null
+            animation.cancel()
+        }
+        petView?.mirror = false
+        player.endReaction()
+        if (redrawNow && petView != null && alive(petTicket)) {
+            redraw()
+            fitFrame()
+        }
+    }
+
+    /** 随机走动 turned off: stop where she is and slide home to the dock she came out at. */
+    private fun homeFromWander() {
+        stopWander(redrawNow = false, later = false)
+        wanderSoon = false
+        val v = petView ?: return
+        val p = petParams ?: return
+        if (!alive(petTicket) || v.companionGeometry != null || dragging || tucking.tucked || capture.inFlight) return
+        slide(v, p, dockedRest(v)) { evaluate() }
+    }
+
+    /** The walk timer went off: pick a place on screen within the safe area and go there steadily. */
+    private fun startWander() {
+        wanderScheduled = false
+        if (!wanderAllowed() || wandering || slideAnim != null) return
+        val v = petView ?: return
+        val p = petParams ?: return
+        val ctx = hostContext ?: return
+        val l = loaded ?: return
+        val pack = l.pack
+        val here = restPos(v, p)
+        val area = safeArea()
+        val areaW = area.screenW - area.left - area.right
+        val areaH = area.screenH - area.top - area.bottom
+        val shorter = minOf(areaW, areaH)
+        val minDistance = ctx.dp(PetWander.MIN_DISTANCE_DP)
+        val maxDistance = (shorter * PetWander.MAX_DISTANCE_SHARE).toInt().coerceAtLeast(minDistance)
+        // Where the walk may take the rest frame: every frame she may show is kept clear of the bars.
+        val bounds = PetWander.bounds(area, edge(ctx), l.frames.walkReach)
+        val to = wander.pick(here, bounds, minDistance, maxDistance)
+        if (to == null) {
+            wanderSoon = false
+            scheduleWander()
+            return
+        }
+        val ticket = windowTickets[v]
+        if (!alive(ticket)) return
+        val speed = ctx.dp(PetWander.SPEED_DP_PER_S) / 1000f
+        val duration = PetWander.durationMs(here, to, speed)
+        wandering = true
+        v.mirror = pack.mirrorWalking(right = to.x > here.x)
+        player.react(pack.walking(), loop = true, now = SystemClock.uptimeMillis())
+        if (looping) restartLoop() else startLoop()
+        wanderAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            this.duration = duration
+            interpolator = LinearInterpolator()
+            addUpdateListener { a ->
+                if (!alive(ticket) || !wandering || petView !== v) return@addUpdateListener
+                placeRest(v, p, PetWander.between(here, to, a.animatedValue as Float))
+                update(v, p)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (wanderAnim !== animation) return
+                    wanderAnim = null
+                    finishWander(v, p, to)
+                }
+            })
+            start()
+        }
+    }
+
+    /** The walk reached [to]: back to the pushed animation; the window around it; queue the next walk. */
+    private fun finishWander(v: PetView, p: WindowManager.LayoutParams, to: WindowPos) {
+        if (!wandering) return
+        wandering = false
+        v.mirror = false
+        player.endReaction()
+        if (alive(petTicket) && petView === v) {
+            placeRest(v, p, to)
+            update(v, p)
+            redraw()
+            fitFrame()
+        }
+        scheduleWander()
+    }
+
+    /** The side of the screen [centerX] is on: which way a bubble, menu or input bar grows from her. */
+    private fun sideOf(centerX: Int, area: SafeArea = safeArea()): Side =
+        if (centerX < area.screenW / 2) Side.LEFT else Side.RIGHT
+
     // ---- touch ----------------------------------------------------------------------------------
 
     /**
@@ -1448,11 +1612,16 @@ internal object PetOverlay {
      * chat page, so she wakes if asleep and naps only after a long while untouched again.
      */
     private fun touched() {
+        stopWander()
         machine.onTouch(now())
         callDart("touch", null) {}
     }
 
     private fun petListener(ticket: OverlayWindowOwner.Ticket) = object : PetView.Listener {
+        override fun onPress() {
+            if (alive(ticket)) stopWander()
+        }
+
         override fun onBlendEnd() {
             if (alive(ticket)) fitFrame()
         }
@@ -1621,6 +1790,7 @@ internal object PetOverlay {
     private fun slide(v: PetView, p: WindowManager.LayoutParams, to: WindowPos, then: (() -> Unit)?) {
         val ticket = windowTickets[v]
         if (!alive(ticket)) return
+        stopWander(redrawNow = false)
         slideAnim?.cancel()
         if (!animationsOn()) {
             placeRest(v, p, to)
@@ -1803,8 +1973,9 @@ internal object PetOverlay {
         val pp = petParams ?: return null
         val f = loaded?.frames ?: return null
         val rest = restPos(pv, pp)
+        val body = f.body.at(rest)
         return EdgeSnap.bubble(
-            f.body.at(rest), f.art(pv.shown).at(rest), dock.side, card.first, card.second, tailPx, safeArea(),
+            body, f.art(pv.shown).at(rest), sideOf(body.centerX), card.first, card.second, tailPx, safeArea(),
             gap = ctx.dp(4f), margin = edge(ctx), tailInset = ctx.dp(20f),
         )
     }
@@ -1952,6 +2123,7 @@ internal object PetOverlay {
         dismissMenu()
         val ctx = hostContext ?: return
         val ticket = windows.claim(OverlayWindowOwner.Role.MENU) ?: return
+        stopWander()
         slideAnim?.cancel()
         removeBubble()
         val menuTarget = machine.last
@@ -1980,9 +2152,10 @@ internal object PetOverlay {
         val pp = petParams ?: return false
         val rest = restPos(pv, pp)
         val body = loaded?.frames?.body?.at(rest) ?: return false
+        val area = safeArea()
         val g = PetWheelGeometry.fit(
             view.rowCount.coerceAtLeast(1),
-            dock.side, body.centerX.toFloat(), body.centerY.toFloat(), safeArea(), ctx.resources.displayMetrics.density,
+            sideOf(body.centerX, area), body.centerX.toFloat(), body.centerY.toFloat(), area, ctx.resources.displayMetrics.density,
             if (view.hosts) 2f else ctx.resources.configuration.fontScale,
             view.labelWidth(),
         )
@@ -2135,6 +2308,7 @@ internal object PetOverlay {
         removeAsk()
         hideTarget()
         stopLoop()
+        stopWander(redrawNow = false)
         stopCompanion()
         petView?.animate()?.cancel()
         petView?.visibility = View.INVISIBLE
@@ -2188,8 +2362,9 @@ internal object PetOverlay {
      */
     private var askH = 0
 
-    /** Where the bar sits with the keyboard down. */
+    /** Where the bar sits with the keyboard down, and which side of her it was fitted to. */
     private var askY = 0
+    private var askSide = Side.RIGHT
     private var askFresh = false
     // New chat keeps the agent route, even while the companion is resident.
     // A target switch or a voice round trip must not change that route.
@@ -2215,8 +2390,10 @@ internal object PetOverlay {
     private fun showAsk(fresh: Boolean, companion: Boolean = companionResident && !fresh) {
         if (capture.inFlight || !interactive() || (companion && !companionResident)) return
         removeAsk()
+        stopWander()
         val ctx = hostContext ?: return
         val pv = petView ?: return
+        val pp = petParams ?: return
         val f = loaded?.frames ?: return
         val ticket = windows.claim(OverlayWindowOwner.Role.ASK) ?: return
         askFresh = fresh
@@ -2235,17 +2412,19 @@ internal object PetOverlay {
         val area = safeArea()
         val gap = ctx.dp(8f)
         val margin = edge(ctx)
-        val at = if (pv.companionGeometry != null) petParams?.let { untuckNow(pv, it); restPos(pv, it) } ?: return
-            else EdgeSnap.position(dock, pv.reach, area, margin)
+        // Beside where she is now (roaming may have taken her anywhere), not the dock she came from.
+        val at = if (pv.companionGeometry != null) { untuckNow(pv, pp); restPos(pv, pp) } else restPos(pv, pp)
         val body = f.body.at(at)
+        val side = sideOf(body.centerX, area)
+        askSide = side
         // Her float's window is just what she draws, so the bar sits right beside her; the pixel
         // pet's keeps clear of every frame it may play.
         val pet = if (pv.companionGeometry != null) body else ScreenRect(at.x + pv.reach.left, body.top, at.x + pv.reach.right, body.bottom)
-        val w = AskPlace.width(pet, dock.side, area, gap, margin, ctx.dp(ASK_MIN_DP), ctx.dp(ASK_MAX_DP))
+        val w = AskPlace.width(pet, side, area, gap, margin, ctx.dp(ASK_MIN_DP), ctx.dp(ASK_MAX_DP))
         // The card is placed; its window is the card and the shadow round it.
         val s = view.shadePx
         val (_, h) = view.measureFor(w + 2 * s)
-        val pos = AskPlace.beside(pet, dock.side, w, h - 2 * s, area, gap, margin)
+        val pos = AskPlace.beside(pet, side, w, h - 2 * s, area, gap, margin)
         // The one window that takes focus, and only while it is open: the keyboard needs it.
         val params = baseParams(w + 2 * s, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH).apply {
             flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
@@ -2302,7 +2481,7 @@ internal object PetOverlay {
         val (_, h) = view.measureFor(p.width)
         if (h == before) return
         askH = h
-        val pos = AskPlace.beside(pet, dock.side, p.width - 2 * s, h - 2 * s, area, ctx.dp(8f), margin)
+        val pos = AskPlace.beside(pet, askSide, p.width - 2 * s, h - 2 * s, area, ctx.dp(8f), margin)
         val lifted = p.y != askY
         askY = pos.y - s
         p.y = if (lifted) (p.y - (h - before)).coerceAtLeast(EdgeSnap.minY(area, margin) - s) else askY
@@ -2746,6 +2925,8 @@ internal object PetOverlay {
         "hit" to loaded?.frames?.hit(petView?.shown)?.let { "${it.left},${it.top} ${it.width}x${it.height}" },
         "shown" to petView?.shown?.name,
         "dragging" to dragging,
+        "wandering" to wandering,
+        "roam" to machine.last?.roam,
         "dock" to "${dock.side.name.lowercase()}@${"%.2f".format(dock.yFraction)}",
         "dimmed" to dimmed,
         "tucked" to tucking.tucked,

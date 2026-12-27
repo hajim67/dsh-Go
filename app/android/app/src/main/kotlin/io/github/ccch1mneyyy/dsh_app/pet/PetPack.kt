@@ -74,6 +74,9 @@ data class PetIdleItem(val anim: PetAnimation, val ms: Long, val weight: Int)
 /** A state's occasional replacement animation (`bonus`, e.g. whale-girl's attention extras). */
 data class PetBonus(val anims: List<PetAnimation>, val chance: Float)
 
+/** Which way the roam animation looks (`roam.faces`); it is mirrored to face the way the pet walks. */
+enum class PetFacing { left, right, front }
+
 /**
  * A runtime pet pack (`assets/pets/<id>/pack.json`):
  * Clawd on Desk state names mapped to animations, busy tiers, reactions, timings. Parsing only;
@@ -104,6 +107,10 @@ class PetPack(
     val idlePool: List<PetIdleItem>,
     /** `bonus`; null when the pack has no such key (format v1: a state's extra animations). */
     val bonus: Map<String, PetBonus>?,
+    /** `roam.anim`: what the pet walks with; null when the pack names none. */
+    val roam: PetAnimation?,
+    /** Which way [roam] looks: the art is mirrored to face the way the pet walks. */
+    val roamFacing: PetFacing,
     /** `hitBoxes.default`. */
     private val defaultHitBox: PetBox? = null,
     /** By animation: `hitBoxes.byAnim`, else `sleeping` for `sleepingAnims`, `wide` for `wideAnims`. */
@@ -146,6 +153,16 @@ class PetPack(
 
     /** How long a one-off of [anim] plays: `timings.playMs`, else two cycles (one for a one-shot). */
     fun playMsOf(anim: PetAnimation): Long = playMs[anim.name] ?: (if (anim.loop) 2 * anim.totalMs else anim.totalMs)
+
+    /** What it walks with: the roam animation, else the idle picture. */
+    fun walking(): PetAnimation = roam ?: primary(IDLE, 0)
+
+    /** Whether the walking art is mirrored to face right ([right]) or left (the chat page's rule). */
+    fun mirrorWalking(right: Boolean): Boolean = when (roamFacing) {
+        PetFacing.left -> right
+        PetFacing.right -> !right
+        PetFacing.front -> false
+    }
 
     /** Union of the boxes of [names] (logical px): the room the pet may need. */
     fun unionBox(names: Collection<String>): PetBox =
@@ -283,7 +300,12 @@ class PetPack(
                 reactions[base] = list + reactions.getValue(k)
                 reactions.remove(k)
             }
-            (root["roam"] as? Map<*, *>)?.get("anim")?.let { ref(it, "roam") }
+            val roamRaw = root["roam"] as? Map<*, *>
+            val roamName = roamRaw?.get("anim")?.let { ref(it, "roam") }
+            val faces = (roamRaw?.get("faces") ?: roamRaw?.get("facing")) as? String
+            // As pet_pack.dart: an explicit `flip: false` keeps front-facing art unmirrored.
+            val roamFacing = if (roamRaw?.get("flip") == false) PetFacing.front
+                else PetFacing.values().firstOrNull { it.name == faces } ?: PetFacing.front
             val playMs = LinkedHashMap<String, Long>()
             ((root["timings"] as? Map<*, *>)?.get("playMs") as? Map<*, *>)?.forEach { (k, v) ->
                 val ms = num(v)?.toLong()
@@ -334,6 +356,8 @@ class PetPack(
                 wideBox = wideBox,
                 idlePool = idlePool,
                 bonus = bonus,
+                roam = roamName?.let { animations.getValue(it) },
+                roamFacing = roamFacing,
                 defaultHitBox = box(hits?.get("default")),
                 hitBoxByAnim = hitBoxByAnim,
             )
