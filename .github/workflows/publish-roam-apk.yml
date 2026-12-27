@@ -1,0 +1,53 @@
+# Copies a finished "Pet roam APK" run artifact into a GitHub Release, so the
+# APK can be downloaded over the much faster release-asset route (and stays
+# available after the artifact expires). Manual dispatch only.
+name: Publish roam APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The "Pet roam APK" run whose artifact to publish
+        required: true
+        default: "52055800058"
+      tag:
+        description: Release tag to create
+        required: true
+        default: "roam-2.1.2-1"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Download the APK artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n dsh-go-pet-roam-apk -D out
+          ls -la out
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" out/*.apk out/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "DSH Go 2.1.2 · pet roam (personal build)" \
+            --notes "Personal build of dsh-go 2.1.2 with out-of-app random pet roaming (default on). Signed with the personal ROAM key. It cannot install over the official app (different signature): back up, uninstall the official app, install this one. The same key signs later builds from this fork, so they can update over this one." \
+            --prerelease
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets --jq '.url, (.assets[] | .name + " " + (.size|tostring))'
