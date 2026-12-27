@@ -217,7 +217,14 @@ fi
 
 # libtawcroot.so for the tawcroot launch method (the default where available), from the pinned tawc commit.
 # Release builds must carry it; other builds go on without it (the option shows unavailable).
-if ! python3 -I "$ROOT/runtime/tawcroot/build.py"; then
+# A libtawcroot.so already placed under runtime/out-tawcroot (the roam build workflow takes it
+# from the official release's runtime) is used as it is instead of rebuilding from source.
+tawcroot_ready=1
+for tf in "${flavors[@]}"; do
+  case "$tf" in arm64) tabi=arm64-v8a ;; *) tabi=x86_64 ;; esac
+  [[ -f "$ROOT/runtime/out-tawcroot/jniLibs/$tabi/libtawcroot.so" ]] || tawcroot_ready=0
+done
+if (( ! tawcroot_ready )) && ! python3 -I "$ROOT/runtime/tawcroot/build.py"; then
   [[ $mode == release ]] && die "tawcroot: libtawcroot.so did not build"
   rm -rf "$ROOT/runtime/out-tawcroot" # never package an older build's library
   echo "build-apk: building without libtawcroot.so; the tawcroot launch option will be unavailable" >&2

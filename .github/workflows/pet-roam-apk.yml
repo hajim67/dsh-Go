@@ -1,9 +1,12 @@
 # Builds an arm64 APK of this fork with the out-of-app pet's random roaming
 # (Kotlin: PetWander / PetOverlay / PetView / PetFrames / PetPack).
 #
-# Fork-only build: it does not publish a release, does not need the licensed
-# companion pack and signs with the generated debug key (no release secrets).
-# Everything else follows .github/workflows/runtime.yml and release-apk.yml.
+# The app code is this fork's. The runtime bundle (Ubuntu rootfs, Node, proot, …)
+# is taken from the official v2.1.2 APK, because rebuilding it from source is slow
+# and its pinned Termux proot package has since disappeared from Termux's mirror.
+# Signing uses the ROAM_* repository secrets (a stable personal key), so later
+# builds install over earlier ones. No release is published and the licensed
+# companion pack is left out.
 name: Pet roam APK
 
 on:
@@ -20,14 +23,17 @@ env:
   TZ: Asia/Shanghai
   FLUTTER_VERSION: 3.47.7
   GRADLE_VERSION: 9.3.1
-  # The app's own version, so the build script accepts it; the build number stays the build minute.
   APP_VERSION: 2.1.2-roam.1
+  # Official v2.1.2 arm64 release (SHA-256 from its release SHA256SUMS).
+  OFFICIAL_APK_VERSION: 2.1.2
+  OFFICIAL_APK_NAME: dsh-go-2.1.2-arm64.apk
+  OFFICIAL_APK_SHA256: 34af068cfd002d331047fbce7b9b8ff5cb54a04a39e80580a40e750edc9d54e4
 
 jobs:
   apk:
     name: Build the arm64 APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       # The Aliyun Maven mirrors are slow and unreliable from GitHub-hosted runners.
       DSH_MAVEN_MIRRORS: "0"
@@ -64,44 +70,94 @@ jobs:
           flutter pub get --enforce-lockfile
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
 
-      # Fast check before the long runtime build: compile the app's Kotlin (the pet code is
+      # Fast check before the long APK build: compile the app's Kotlin (the pet code is
       # Kotlin) without the Dart/Flutter AOT step so a Kotlin mistake fails in a few minutes.
       - name: Compile the app's Kotlin first
         working-directory: app/android
         run: gradle :app:compileArm64ReleaseKotlin -x :app:compileFlutterBuildArm64Release --stacktrace
 
-      - name: Restore the runtime download cache
-        id: runtime-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: runtime/.cache
-          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
-          restore-keys: runtime-downloads-v1-
-
-      - name: Build the arm64 runtime
-        run: bash runtime/build-runtime.sh arm64-v8a
-
-      - name: Save the runtime download cache
-        if: always() && steps.runtime-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: runtime/.cache
-          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
+      - name: Take the runtime from the official 2.1.2 APK
+        run: |
+          set -euo pipefail
+          apk="$RUNNER_TEMP/$OFFICIAL_APK_NAME"
+          url="https://github.com/ccch1mneyyy/dsh-Go/releases/download/v$OFFICIAL_APK_VERSION/$OFFICIAL_APK_NAME"
+          if ! curl -fL --retry 4 --retry-all-errors -o "$apk" "$url"; then
+            curl -fL --retry 4 --retry-all-errors -o "$apk" "https://dl.chimneys.ai/download/$OFFICIAL_APK_VERSION/$OFFICIAL_APK_NAME"
+          fi
+          echo "$OFFICIAL_APK_SHA256  $apk" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/official" \
+            runtime/out/arm64-v8a/assets runtime/out/arm64-v8a/jniLibs/arm64-v8a \
+            runtime/out-tawcroot/jniLibs/arm64-v8a
+          unzip -q "$apk" 'assets/runtime/*' -d "$RUNNER_TEMP/official"
+          unzip -q "$apk" \
+            'lib/arm64-v8a/libproot.so' 'lib/arm64-v8a/libproot-loader.so' \
+            'lib/arm64-v8a/libtalloc.so' 'lib/arm64-v8a/libandroid-shmem.so' \
+            'lib/arm64-v8a/libtawcroot.so' -d "$RUNNER_TEMP/official"
+          cp -a "$RUNNER_TEMP/official/assets/runtime" runtime/out/arm64-v8a/assets/runtime
+          cp "$RUNNER_TEMP/official/lib/arm64-v8a/libproot.so" \
+             "$RUNNER_TEMP/official/lib/arm64-v8a/libproot-loader.so" \
+             "$RUNNER_TEMP/official/lib/arm64-v8a/libtalloc.so" \
+             "$RUNNER_TEMP/official/lib/arm64-v8a/libandroid-shmem.so" \
+             runtime/out/arm64-v8a/jniLibs/arm64-v8a/
+          cp "$RUNNER_TEMP/official/lib/arm64-v8a/libtawcroot.so" runtime/out-tawcroot/jniLibs/arm64-v8a/
+          rm -f "$apk"
+          du -sh runtime/out runtime/out-tawcroot
 
       - name: Check the runtime bundle
         run: python3 -I tooling/check_runtime_bundle.py arm64
 
-      - name: Make sure the pinned NDK is installed
+      - name: Install the NDK versions the build may ask for
+        run: |
+          set -u
+          versions="$(python3 - <<'PY'
+          import json, os, pathlib, re
+          vs = set()
+          try:
+              vs.add(json.load(open('runtime/tawcroot/source.json'))['ndkVersion'])
+          except Exception:
+              pass
+          root = pathlib.Path(os.environ.get('FLUTTER_ROOT', ''), 'packages/flutter_tools/gradle')
+          for p in (root.rglob('*.kt') if root.exists() else []):
+              s = p.read_text(errors='ignore')
+              for m in re.finditer(r'ndkVersion[^\n]{0,80}?"([0-9]+\.[0-9]+\.[0-9]+)"', s):
+                  vs.add(m.group(1))
+          print(' '.join(sorted(vs)))
+          PY
+          )"
+          for v in $versions; do
+            if [ ! -d "$ANDROID_HOME/ndk/$v" ]; then
+              echo "installing NDK $v"
+              yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$v" >/dev/null || true
+            fi
+          done
+
+      - name: Materialize the personal signing key
+        env:
+          ROAM_KEYSTORE_BASE64: ${{ secrets.ROAM_KEYSTORE_BASE64 }}
+          ROAM_STORE_PASSWORD: ${{ secrets.ROAM_STORE_PASSWORD }}
+          ROAM_KEY_ALIAS: ${{ secrets.ROAM_KEY_ALIAS }}
+          ROAM_KEY_PASSWORD: ${{ secrets.ROAM_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ndk=$(python3 -c "import json; print(json.load(open('runtime/tawcroot/source.json'))['ndkVersion'])")
-          echo "NDK $ndk"
-          if [ ! -d "$ANDROID_HOME/ndk/$ndk" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
+          if [ -z "${ROAM_KEYSTORE_BASE64:-}" ] || [ -z "${ROAM_STORE_PASSWORD:-}" ] || [ -z "${ROAM_KEY_ALIAS:-}" ] || [ -z "${ROAM_KEY_PASSWORD:-}" ]; then
+            echo "No personal signing secrets here; the release build falls back to a generated debug key." >&2
+            exit 0
           fi
+          umask 077
+          store="$RUNNER_TEMP/roam-release.jks"
+          printf '%s' "$ROAM_KEYSTORE_BASE64" | base64 -d > "$store"
+          cat > app/android/key.properties <<EOF
+          storeFile=$store
+          storePassword=$ROAM_STORE_PASSWORD
+          keyAlias=$ROAM_KEY_ALIAS
+          keyPassword=$ROAM_KEY_PASSWORD
+          EOF
+          umask 022
+          echo "Signing with $ROAM_KEY_ALIAS"
 
       # --no-companion: the licensed Live2D companion pack is not in the repository.
-      # --no-star: no donation prompt. No key.properties: release build signed with the debug key.
+      # --no-star: no star prompt. build-apk.sh reuses the prebuilt libtawcroot.so taken
+      # from the official APK instead of rebuilding it from source (and an NDK).
       - name: Build the arm64 release APK
         run: |
           set -euo pipefail
@@ -109,8 +165,11 @@ jobs:
           apk="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
           mkdir -p out
           cp "$apk" "out/dsh-go-$APP_VERSION-arm64.apk"
-          (cd out && sha256sum "dsh-go-$APP_VERSION-arm64.apk" > SHA256SUMS)
-          cat out/SHA256SUMS
+          (cd out && sha256sum "dsh-go-$APP_VERSION-arm64.apk" > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/roam-release.jks" app/android/key.properties
 
       - name: Keep the APK as a run artifact
         uses: actions/upload-artifact@v4
